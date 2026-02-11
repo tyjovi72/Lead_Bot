@@ -28,18 +28,23 @@ uvicorn review_bot.main:app --reload
 - `OPENAI_API_KEY`: required for LLM sentiment analysis.
 - `OWNER_PHONE`: where neutral/negative alerts should be sent.
 - `REVIEW_LINK`: link to Google/Yelp/Facebook review page.
+- `TWILIO_ACCOUNT_SID`: Twilio account SID for SMS sending.
+- `TWILIO_AUTH_TOKEN`: Twilio auth token.
+- `TWILIO_FROM_PHONE`: Twilio number used to send outbound SMS.
+
+If Twilio variables are missing, the app runs in safe no-op mode and logs "Would send ..." instead of sending text messages.
 
 ## Endpoints
 
 ### `POST /webhooks/follow-up`
-Sends the first message after service.
+Sends the first message after service through Twilio.
 
 Form fields:
 - `customer_phone` (required)
 - `customer_name` (optional)
 
 ### `POST /webhooks/inbound-reply`
-Processes customer replies.
+Processes customer replies, sends customer response via Twilio, and sends owner alert via Twilio when feedback is neutral/negative.
 
 Form fields:
 - `from_phone` (required)
@@ -52,21 +57,24 @@ Example response:
   "sentiment": "negative",
   "confidence": 0.82,
   "customer_reply": "Thanks for sharing this. We take feedback seriously and will follow up to make things right.",
-  "owner_alert": "Action needed: customer +1555... reported negative feedback. Message: ..."
+  "owner_alert": "Action needed: customer +1555... reported negative feedback. Message: ...",
+  "customer_delivery": {"status": "sent", "sid": "SM..."},
+  "owner_delivery": {"status": "sent", "sid": "SM..."}
 }
 ```
 
-## Twilio integration points
+## Twilio setup
 
-The project logs outbound messages where Twilio API calls should go:
-- In `/webhooks/follow-up`: send the initial SMS.
-- In `/webhooks/inbound-reply`: send customer follow-up and owner alert.
-
-This makes it easy to plug in your Twilio credentials and go live.
+1. Create/buy a Twilio phone number with SMS enabled.
+2. Set the three Twilio env vars in `.env`.
+3. In Twilio Console, configure your incoming SMS webhook to:
+   - `POST https://YOUR_DOMAIN/webhooks/inbound-reply`
+4. Trigger outbound follow-up from your POS/CRM flow by calling:
+   - `POST https://YOUR_DOMAIN/webhooks/follow-up`
 
 ## Sales packaging idea
 
 Offer this as a monthly service:
-- Setup fee (brand voice, link setup, phone number provisioning)
+- Setup fee (brand voice, link setup, Twilio provisioning)
 - Monthly bot fee (hosting + monitoring + optimization)
 - Optional premium analytics dashboard

@@ -14,6 +14,13 @@ try:
 except ImportError:  # pragma: no cover
     OpenAI = None  # type: ignore
 
+try:
+    from twilio.base.exceptions import TwilioRestException
+    from twilio.rest import Client as TwilioClient
+except ImportError:  # pragma: no cover
+    TwilioClient = None  # type: ignore
+    TwilioRestException = Exception  # type: ignore
+
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -50,7 +57,6 @@ class SentimentAnalyzer:
             )
 
         if not self.client:
-            # local heuristic fallback so the service still functions in dev
             lowered = message.lower()
             if any(word in lowered for word in ["great", "awesome", "love", "perfect", "thanks"]):
                 return SentimentResult(sentiment="positive", confidence=0.75, reasoning="Heuristic positive")
@@ -86,10 +92,44 @@ class SentimentAnalyzer:
             )
 
 
+class SMSClient:
+    """Twilio sender with no-op fallback for local development."""
+
+    def __init__(self) -> None:
+        self.from_phone = os.getenv("TWILIO_FROM_PHONE", "")
+        account_sid = os.getenv("TWILIO_ACCOUNT_SID")
+        auth_token = os.getenv("TWILIO_AUTH_TOKEN")
+        has_twilio = bool(TwilioClient and account_sid and auth_token and self.from_phone)
+        self.client = TwilioClient(account_sid, auth_token) if has_twilio else None
+
+    def send_sms(self, to_phone: str, message: str) -> dict:
+        if not self.client:
+            logger.info("Twilio not configured. Would send to %s: %s", to_phone, message)
+            return {"status": "skipped", "sid": None}
+
+        try:
+            sms = self.client.messages.create(
+                body=message,
+                from_=self.from_phone,
+                to=to_phone,
+            )
+            logger.info("Twilio SMS sent to %s with sid=%s", to_phone, sms.sid)
+            return {"status": "sent", "sid": sms.sid}
+        except TwilioRestException as exc:  # pragma: no cover
+            logger.exception("Twilio send failed: %s", exc)
+            return {"status": "error", "sid": None, "error": str(exc)}
+
+
 class ReviewBotService:
-    def __init__(self, config: BusinessConfig, analyzer: SentimentAnalyzer | None = None) -> None:
+    def __init__(
+        self,
+        config: BusinessConfig,
+        analyzer: SentimentAnalyzer | None = None,
+        sms_client: SMSClient | None = None,
+    ) -> None:
         self.config = config
         self.analyzer = analyzer or SentimentAnalyzer()
+        self.sms_client = sms_client or SMSClient()
 
     def first_follow_up_message(self, customer_name: str | None = None) -> str:
         greeting = f"Hi {customer_name}, " if customer_name else "Hi, "
@@ -97,6 +137,11 @@ class ReviewBotService:
             f"{greeting}thanks for visiting us today! We'd love to hear how your experience was. "
             "Just reply with a quick note."
         )
+
+    def send_initial_follow_up(self, customer_phone: str, customer_name: str | None = None) -> dict:
+        text = self.first_follow_up_message(customer_name=customer_name)
+        delivery = self.sms_client.send_sms(to_phone=customer_phone, message=text)
+        return {"customer_phone": customer_phone, "outbound_text": text, "delivery": delivery}
 
     def handle_reply(self, customer_phone: str, message: str) -> dict:
         result = self.analyzer.analyze(message)
@@ -116,11 +161,18 @@ class ReviewBotService:
                 f"Message: {message}"
             )
 
+        customer_delivery = self.sms_client.send_sms(to_phone=customer_phone, message=customer_reply)
+        owner_delivery = None
+        if owner_alert:
+            owner_delivery = self.sms_client.send_sms(to_phone=self.config.owner_phone, message=owner_alert)
+
         return {
             "sentiment": result.sentiment,
             "confidence": result.confidence,
             "customer_reply": customer_reply,
             "owner_alert": owner_alert,
+            "customer_delivery": customer_delivery,
+            "owner_delivery": owner_delivery,
         }
 
 
@@ -141,10 +193,7 @@ def health() -> dict:
 
 @app.post("/webhooks/follow-up")
 def send_follow_up(customer_phone: str = Form(...), customer_name: str | None = Form(default=None)) -> dict:
-    text = service.first_follow_up_message(customer_name=customer_name)
-    # Here you would call Twilio's API to send SMS.
-    logger.info("Would send to %s: %s", customer_phone, text)
-    return {"customer_phone": customer_phone, "outbound_text": text}
+    return service.send_initial_follow_up(customer_phone=customer_phone, customer_name=customer_name)
 
 
 @app.post("/webhooks/inbound-reply")
@@ -152,13 +201,4 @@ def inbound_reply(from_phone: str = Form(...), body: str = Form(...)) -> dict:
     if not from_phone or not body:
         raise HTTPException(status_code=400, detail="from_phone and body are required")
 
-    decision = service.handle_reply(customer_phone=from_phone, message=body)
-
-    # Here you would send customer_reply via Twilio.
-    logger.info("Customer response to %s: %s", from_phone, decision["customer_reply"])
-
-    # For non-positive feedback, route concern to owner.
-    if decision["owner_alert"]:
-        logger.info("Owner alert to %s: %s", service.config.owner_phone, decision["owner_alert"])
-
-    return decision
+    return service.handle_reply(customer_phone=from_phone, message=body)
